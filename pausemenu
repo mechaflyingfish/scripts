@@ -1,0 +1,191 @@
+extends CanvasLayer
+
+signal shown
+signal hidden
+
+@onready var audio_stream_player: AudioStreamPlayer = $AudioStreamPlayer
+@onready var tab_container: TabContainer = $Control/TabContainer
+
+@onready var Button_Quit: Button = $Control/TabContainer/System/VBoxContainer/Button_Quit
+@onready var Button_Save: Button = $Control/TabContainer/System/VBoxContainer/Button_Save
+@onready var Button_Load: Button = $Control/TabContainer/System/VBoxContainer/Button_Load
+@onready var ItemDescription: Label = $Control/TabContainer/Inventory/ItemDescription
+
+@onready var save_load_overlay: Panel = $Control/TabContainer/System/SaveLoadOverlay
+@onready var slot_list: VBoxContainer = $Control/TabContainer/System/SaveLoadOverlay/VBoxContainer/ScrollContainer/SlotList
+@onready var confirm_overwrite: ConfirmationDialog = $Control/TabContainer/System/SaveLoadOverlay/ConfirmOverwrite
+
+var selected_slot: int = -1
+var current_mode: String = "" # "save" or "load"
+var is_paused: bool = false
+
+func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	hide_pause_menu()
+
+	Button_Save.pressed.connect(_on_save_pressed)
+	Button_Load.pressed.connect(_on_load_pressed)
+	Button_Quit.pressed.connect(_on_quit_pressed)
+	confirm_overwrite.confirmed.connect(_on_overwrite_confirmed)
+
+func _unhandled_input(event: InputEvent) -> void:
+	if save_load_overlay.visible:
+		if event.is_action_pressed("Pause") or event.is_action_pressed("ui_cancel"):
+			save_load_overlay.visible = false
+			tab_container.get_tab_bar().grab_focus()
+			get_viewport().set_input_as_handled()
+		return
+
+	if event.is_action_pressed("Pause"):
+		if not is_paused:
+			if Dialogic.current_timeline != null:
+				return
+			show_pause_menu()
+		else:
+			hide_pause_menu()
+		get_viewport().set_input_as_handled()
+
+	if is_paused:
+		if event.is_action_pressed("right_bumper"):
+			change_tab(1)
+		elif event.is_action_pressed("left_bumper"):
+			change_tab(-1)
+
+func show_pause_menu() -> void:
+	get_tree().paused = true
+	visible = true
+	is_paused = true
+	tab_container.current_tab = 0
+	shown.emit()
+
+func hide_pause_menu() -> void:
+	get_tree().paused = false
+	visible = false
+	is_paused = false
+	hidden.emit()
+
+func _on_save_pressed() -> void:
+	if not is_paused:
+		return
+	current_mode = "save"
+	_refresh_slots()
+	save_load_overlay.visible = true
+
+func _on_load_pressed() -> void:
+	if not is_paused:
+		return
+	current_mode = "load"
+	_refresh_slots()
+	save_load_overlay.visible = true
+
+func _on_quit_pressed() -> void:
+	get_tree().quit()
+
+func update_item_description(new_text: String) -> void:
+	ItemDescription.text = new_text
+
+func play_audio(audio: AudioStream) -> void:
+	audio_stream_player.stream = audio
+	audio_stream_player.play()
+
+func change_tab(_i: int = 1) -> void:
+	tab_container.current_tab = wrapi(tab_container.current_tab + _i, 0, tab_container.get_tab_count())
+	tab_container.get_tab_bar().grab_focus()
+
+# --- Slot overlay logic ---
+func _refresh_slots() -> void:
+	# Clear old buttons
+	for child in slot_list.get_children():
+		child.queue_free()
+	
+	var first_btn: Button = null
+	
+	# Rebuild slots
+	for i in range(1, 6):
+		var slot_index = i
+		var btn = Button.new()
+		btn.focus_mode = Control.FOCUS_ALL
+		btn.text = _get_slot_text(slot_index)
+		btn.name = str(slot_index)
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn.custom_minimum_size = Vector2(0, 40)
+		btn.pressed.connect(func(): _on_slot_clicked(slot_index))
+		slot_list.add_child(btn)
+		
+		if i == 1:
+			first_btn = btn  # remember the first slot button
+
+	# Defer focus only after the last button is added
+	if first_btn != null:
+		slot_list.get_child(slot_list.get_child_count() - 1).call_deferred("_grab_first_slot_focus", first_btn)
+
+func _get_slot_text(slot: int) -> String:
+	var meta = GlobalSaveManager.get_slot_metadata(slot)
+	if meta.is_empty():
+		return "Slot %d: [Empty]" % slot
+	else:
+		return "Slot %d:\nSaved: %s\nScene: %s\nPlaytime: %d sec" % [
+			slot,
+			meta.save_time,
+			meta.scene_name,
+			meta.play_time
+		]
+
+func _on_slot_clicked(slot: int) -> void:
+	selected_slot = slot
+	if current_mode == "save":
+		GlobalSaveManager.save_game(slot)
+		print("Saved to slot %d" % slot)
+	elif current_mode == "load":
+		GlobalSaveManager.load_game(slot)
+		print("Loaded from slot %d" % slot)
+	
+	_refresh_slots()
+	save_load_overlay.visible = false
+	tab_container.get_tab_bar().grab_focus()
+
+func _save_to_slot() -> void:
+	if selected_slot == -1:
+		return
+	GlobalSaveManager.save_game(selected_slot)
+	print("Saved to slot %d" % selected_slot)
+	_refresh_slots()
+
+func _on_overwrite_confirmed() -> void:
+	_save_to_slot()
+
+# --- Scroll helper for Godot 4.4 ---
+func _scroll_to_slot(btn: Button) -> void:
+	var scroll: ScrollContainer = slot_list.get_parent()
+	if scroll:
+		scroll.ensure_control_visible(btn)
+
+func _focus_first_slot() -> void:
+	if slot_list.get_child_count() == 0:
+		return
+	
+	var first = slot_list.get_child(0)
+	first.grab_focus()
+
+	var was_paused = get_tree().paused
+	get_tree().paused = false
+
+	var scroll: ScrollContainer = slot_list.get_parent()
+	if scroll:
+		scroll.scroll_vertical = 0
+
+	first.grab_focus()
+	_scroll_to_slot(first)
+
+	get_tree().paused = was_paused
+
+func _grab_first_slot_focus(first_btn: Button) -> void:
+	if first_btn and save_load_overlay.visible:
+		# Temporarily unpause so focus works if tree is paused
+		var was_paused = get_tree().paused
+		get_tree().paused = false
+		
+		first_btn.grab_focus()
+		_scroll_to_slot(first_btn)
+		
+		get_tree().paused = was_paused
